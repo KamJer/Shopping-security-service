@@ -9,6 +9,7 @@ import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import pl.kamjer.ShoppingSecService.exception.AuthenticationFailedException;
 import pl.kamjer.ShoppingSecService.exception.ForbiddenException;
 import pl.kamjer.ShoppingSecService.exception.NoResourcesFoundException;
 
@@ -60,6 +61,13 @@ public class ShoppingListControllerAdvice {
     public ResponseEntity<String> handleBadCredentials(Exception ex, Principal principal) {
         String textForError = textForError(principal);
         log.error(textForError, ex);
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(ex.getMessage());
+    }
+
+    @ExceptionHandler({AuthenticationFailedException.class})
+    public ResponseEntity<String> handleAuthenticationFailed(Exception ex, Principal principal) {
+        String textForError = textForError(principal);
+        log.warn(textForError + ex.getMessage());
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(ex.getMessage());
     }
 

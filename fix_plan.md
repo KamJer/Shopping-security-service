@@ -7,36 +7,50 @@
 
 ## PRIORYTET 1: Bezpieczenstwo (KRYTYCZNE)
 
-### 1.1. Username enumeration via registration + validate endpoints
+### 1.1. Username enumeration via registration + validate endpoints ✅ 2026-10-11 — session opencode
 
 **Problem:** Registration endpoint zwraca 200 na success, 400 na duplicate username. Public `validateUser` endpoint rzuca `BadCredentialsException` dla invalid tokens i non-existent users — to samo.
 **Lokalizacja:** `UserController.java:116`, `UserService.java:68,74,81`
 
 **Plan:**
 
-Krok 1: Unifikacja message bledow
-- Registration: zawsze zwracac 201 z `savedTime` (nawet przy duplicate)
-- Login: zawsze `BadCredentialsException` z message "Invalid username or password" (nie leakuje czy user exists)
-- Validate: zawsze `BadCredentialsException` z message "Invalid or expired token" (nie leakuje czy user exists)
+Krok 1: Unifikacja message bledow ✅ 2026-10-11
+- Registration: ~~zawsze zwracac 201 z `savedTime` (nawet przy duplicate)~~ ✅ — `registerUser` zwraca 201 + `savedTime` zawsze (tez dla duplicate); **usuniety auto-login przy rejestracji** (autologin przy duplicate leakowal konto) — klient loguje sie osobno po rejestracji; `insertUser` cicho ignoruje duplikat (bez nadpisywania hasla, bez bledu)
+- Login: ~~zawsze `BadCredentialsException` z message "Invalid username or password" (nie leakuje czy user exists)~~ ✅ — `logUser` catchuje `AuthenticationException` i rzuca `AuthenticationFailedException("Invalid username or password")` (ogolny komunikat)
+- Validate: ~~zawsze `BadCredentialsException` z message "Invalid or expired token" (nie leakuje czy user exists)~~ ✅ — `validateUser` + controller (brak/niepoprawny Bearer header) + refresh (brak tokena) rzucaja `AuthenticationFailedException("Invalid or expired token")`
 
-Krok 2: Usuniec `BadCredentialsException` dla non-authentication bledow
-- `UserService.java:68,74,81` — `BadCredentialsException` uzyty dla "user not found"
-- Zmienic na custom exception np. `AuthenticationFailedException`
+Krok 2: Usuniec `BadCredentialsException` dla non-authentication bledow ✅ 2026-10-11
+- ~~`UserService.java:68,74,81` — `BadCredentialsException` uzyty dla "user not found"~~ ✅
+- ~~Zmienic na custom exception np. `AuthenticationFailedException`~~ ✅ — dodano `exception/AuthenticationFailedException.java`; handler w `ShoppingListControllerAdvice` mapuje ja na 401 (log.warn bez stacktrace, nie zmienia logiki `BadCredentialsException`)
+
+Dodatkowe: `@UniqUserNameConstraint` usuniety z `UserRequestDto.userName` (400 na duplikat = wektor enumeracji; zrodlo: `UniqUserNameConstraintValidator` → `existsByUserName`). Klasa `UniqUserNameConstraint`/`Validator` pozostawione nieuzywane.
+Klienci: Android rejestruje przez `POST /user` (zwraca `LocalDateTime`) — bez zmian. **Web** `login.ts:onRegister()` — konto zawsze zakladane (201), po sukcesie `onLogin()` (jezeli nazwa zajeta → ogolny blad logowania).
+Testy: `UserServiceTest` (Mockito, 7 testow) — insertUser duplikat/nowy, logUser ten sam komunikat przy zlych haslach i nieistniejacym userze, validateUser ten sam komunikat dla invalid tokena i braku usera, poprawne validateUser. Uruchomienie: `mvn -Dtest=UserServiceTest test` (pelny `mvn test` + context test wymaga MariaDB i zmiennych env).
 
 ---
 
-### 1.2. Public validateUser endpoint bez rate limiting
+### 1.2. Public validateUser endpoint bez rate limiting ✅ 2026-10-11 — session opencode
 
 **Problem:** `GET /user` (permitAll) bez rate limiting — mozliwosc brute-force tokenow.
 **Lokalizacja:** `UserController.java:116`
 
 **Plan:**
 
-Krok 1: Dodac Spring Boot RateLimiter (lub Resilience4j)
-- Ograniczyc `/user` endpoint do N requestow na minute na IP
-- Zwracac 429 Too Many Requests przy przekroczeniu
+Krok 1: Dodac Spring Boot RateLimiter (lub Resilience4j) ✅ 2026-10-11
+- ~~Ograniczyc `/user` endpoint do N requestow na minute na IP~~ ✅ — `RateLimitFilter` (bucket4j 8.21.0, `bucket4j_jdk17-core`) z per-IP token bucketem (`ConcurrentHashMap<String,Bucket>`); domyslnie 30 req / 1 min (konfigurowalne `security.rate-limiter.*`); dev = 120
+- ~~Zwracac 429 Too Many Requests przy przekroczeniu~~ ✅ — 429 + tekstowy komunikat
 
-Krok 2: Dodac header `Retry-After` w odpowiedzi 429
+Krok 2: Dodac header `Retry-After` w odpowiedzi 429 ✅ 2026-10-11
+- ~~header `Retry-After`~~ ✅ — liczba sekund do odnowienia jednego tokenu (`ceil(period / limit)`)
+
+Szczegoly implementacji:
+- `config/security/RateLimitFilter.java` — `OncePerRequestFilter`, `shouldNotFilter` przepuszcza wszystko poza `GET /user` (lub gdy `enabled=false`); liczy z `request.getRemoteAddr()`
+- `config/security/RateLimitConfig.java` — `FilterRegistrationBean` z `setEnabled(false)`, zeby filtr nie byl rejestrowany podwojnie (servlet + security chain)
+- `WebSecurityConfiguration` — filtr dodany `.addFilterBefore(rateLimitFilter, UsernamePasswordAuthenticationFilter.class)`
+- `application.properties` — `security.rate-limiter.enabled=true`, `.limit=30`, `.period-minutes=1`; `application-dev.properties` — `.limit=120`
+- `pom.xml` — dodana zaleznosc `com.bucket4j:bucket4j_jdk17-core:8.21.0`
+- README zaktualizowane (rejestracja bez auto-loginu + sekcja Rate limiting)
+- Uwaga: bucket w pamieci instancji (nie wspoldzielony miedzy replikami) — przy skalowaniu wymagane takze ograniczanie na infrastrukturze (Nginx); brak dedykowanych testow filtra (plan 1.2 ich nie przewidywal)
 
 ---
 
@@ -66,9 +80,16 @@ Krok 1: Zmienic `new BCryptPasswordEncoder()` na `new BCryptPasswordEncoder(12)`
 
 ---
 
-### 1.5. Zwrocic access token jako HttpOnly cookie (dual-delivery)
+### 1.5. Zwrocic access token jako HttpOnly cookie (dual-delivery) ✅ 2026-10-10 — NIE DOTYCZY
 
-**Problem:** Obecnie access token zwrocany tylko w body JSON. Browser (ShoppingListWeb) potrzebuje dostepu do access tokena w pamieci (in-memory storage) — HttpOnly cookie chroni przed XSS.
+**DECYZJA (2026-10-10 — session opencode):** świadomie NIE wdrażamy cookie-only dla access tokena. Zostajemy przy obecnym modelu:
+- **Web (przeglądarka):** access token w pamięci JS + prezentacja przez `Authorization` header (REST) i `?token=` (WebSocket handshake). Zgodne z decyzją w `AGENTS.md` (Web zostaje na `?token=`).
+- **Android:** access token przez `Authorization: Bearer`.
+- **Refresh token:** JEST JUŻ dostarczany podwójnie (dual-delivery) — `Set-Cookie: refreshToken=...; HttpOnly; Secure; SameSite=Strict` **oraz** w body JSON (`UserController.loginUser:58-65`, `/register`, `/refresh`, logout czyszczący cookie). Web odtwarza sesję po reloadzie przez `GET /user/refresh` z `withCredentials`.
+
+**Uzasadnienie (dlaczego access-token cookie zbędny):** HttpOnly cookie jest nieczytelny dla JS, więc przeglądarka nie mogłaby wstawić tokena do `Authorization` ani `?token=`. Cookie-only dla access tokena wymagałby przeprojektowania Web na auth oparty w całości na cookie, co pociąga za sobą CSRF, walidację `Origin` przy WebSocket (CSWSH), konfigurację CORS/`Secure`/`SameSite` — i jest sprzeczne z przyjętym modelem. Refresh w HttpOnly cookie w pełni pokrywa potrzebę bezpiecznego odtwarzania sesji.
+
+**Problem (oryginalny, dla historii):** Obecnie access token zwrocany tylko w body JSON. Browser (ShoppingListWeb) potrzebuje dostepu do access tokena w pamieci (in-memory storage) — HttpOnly cookie chroni przed XSS.
 **Lokalizacja:** `LoginResponseDto.java`, `AuthController.java`, `UserController.java` (login, register, refresh endpoints)
 
 **Plan:**
@@ -88,10 +109,11 @@ Krok 2: Zaktualizowac JWT validation filter
 Krok 3: Zaktualizowac endpoint logout
 - `UserController.java` — logout musi czyszczyc HttpOnly cookie (`access_token=null`, maxAge=0)
 
-**Testy do napisania:**
-- `AuthControllerTest.java` — login zwraca HttpOnly cookie i access_token w body
-- `JwtAuthFilterTest.java` — token z cookie, token z header, brak token
-- `UserControllerTest.java` — logout czysci cookie
+**Testy do napisania:** ✅ 2026-10-10 — NIE DOTYCZY (cookie-only dla access tokena nie jest wdrażany)
+- ~~`AuthControllerTest.java` — login zwraca HttpOnly cookie i access_token w body~~
+- ~~`JwtAuthFilterTest.java` — token z cookie, token z header, brak token~~
+- ~~`UserControllerTest.java` — logout czysci cookie~~
+- (Istniejące cookie `refreshToken` — pokryte przez testy `/user/refresh` i `/user/logout` wg sekcji 3)
 
 
 ---

@@ -30,6 +30,8 @@ public class WebSecurityConfiguration {
 
     private JwtAuthFilter jwtAuthFilter;
 
+    private RateLimitFilter rateLimitFilter;
+
     /**
      * User details service for loading user information from the database.
      * This is used by Spring Security for authentication purposes.
@@ -71,6 +73,7 @@ public class WebSecurityConfiguration {
                                 .anyRequest().authenticated()
 
                 )
+                .addFilterBefore(rateLimitFilter, UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
         return httpSecurity.build();
     }

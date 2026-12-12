@@ -3,11 +3,12 @@ package pl.kamjer.ShoppingSecService.service;
 import jakarta.transaction.Transactional;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.authentication.AuthenticationManager;
-import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
+import pl.kamjer.ShoppingSecService.exception.AuthenticationFailedException;
 import pl.kamjer.ShoppingSecService.exception.ForbiddenException;
 import pl.kamjer.ShoppingSecService.exception.NoResourcesFoundException;
 import pl.kamjer.ShoppingSecService.model.User;
@@ -39,6 +40,11 @@ public class UserService extends CustomService {
     @Transactional
     public LocalDateTime insertUser(UserRequestDto userDto) {
         LocalDateTime savedTime = LocalDateTime.now();
+//        registering an already existing user name must not reveal that it exists
+//        (username enumeration), so it is silently ignored and success is returned
+        if (userRepository.existsByUserName(userDto.getUserName())) {
+            return savedTime;
+        }
         User user = User.builder()
                 .userName(userDto.getUserName())
                 .password(passwordEncoder.encode(userDto.getPassword()))
@@ -58,27 +64,33 @@ public class UserService extends CustomService {
 
     @Transactional
     public TokenDto logUser(UserRequestDto userDto) {
-        authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(
-                        userDto.getUserName(),
-                        userDto.getPassword()
-                )
-        );
+        try {
+            authenticationManager.authenticate(
+                    new UsernamePasswordAuthenticationToken(
+                            userDto.getUserName(),
+                            userDto.getPassword()
+                    )
+            );
+        } catch (AuthenticationException e) {
+//            generic message: does not reveal whether the user name exists
+            throw new AuthenticationFailedException("Invalid username or password");
+        }
         User user = userRepository.findByUserName(userDto.getUserName())
-                .orElseThrow(() -> new BadCredentialsException("Invalid username or password"));
+                .orElseThrow(() -> new AuthenticationFailedException("Invalid username or password"));
         return jwtService.newTokens(user);
     }
 
     public UserInfoDto validateUser(String token) {
         if (jwtService.isAccessValid(token)) {
-            User user = userRepository.findByUserName(jwtService.extractUsernameAccess(token)).orElseThrow(() -> new BadCredentialsException("Invalid or expired token"));
+            User user = userRepository.findByUserName(jwtService.extractUsernameAccess(token))
+                    .orElseThrow(() -> new AuthenticationFailedException("Invalid or expired token"));
             return UserInfoDto.builder()
                     .userName(user.getUserName())
                     .savedTime(user.getSavedTime())
                     .role(user.getRole())
                     .build();
         }
-        throw new BadCredentialsException("Invalid or expired token");
+        throw new AuthenticationFailedException("Invalid or expired token");
     }
 
     @Transactional

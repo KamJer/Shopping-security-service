@@ -5,11 +5,12 @@ Provides user registration, JWT access and refresh tokens with rotation, token v
 
 ## Features
 
-- **User registration** – with validation, unique username constraint, and BCrypt password hashing
+- **User registration** – with validation and BCrypt password hashing; duplicate usernames are silently accepted (returns success) so the endpoint does not leak whether an account exists (no username enumeration)
 - **Login** – returns access (JWT, 15 min) + refresh (JWT, 14 days) tokens; refresh token also issued as an HTTP-only, Secure, SameSite=Strict cookie
 - **Refresh token rotation** – each refresh issues a new token pair and revokes the previous one; reuse detection revokes all tokens for the user
 - **Logout** – revokes all refresh tokens and clears the cookie
 - **Public token validation** – other services can validate access tokens via `GET /user`
+- **Rate limiting** – per-IP token bucket (bucket4j) on the public `GET /user` endpoint: HTTP 429 + `Retry-After` when the limit is exceeded
 - **Saved-time tracking** – optimistic-locking timestamp per user for data synchronization
 - **Stateless API security** – Spring Security with custom JWT filter, no HTTP sessions
 - **Database migrations** – Flyway-managed schema (MariaDB)
@@ -22,6 +23,7 @@ Layered Spring Boot application.
 |-------|-----------|
 | Web | Spring Web (REST), embedded Tomcat |
 | Security | Spring Security, custom `JwtAuthFilter`, JJWT 0.11.5 (HMAC-SHA256) |
+| Rate limiting | bucket4j (`RateLimitFilter`) – per-IP token bucket on `GET /user` |
 | Persistence | Spring Data JPA, Hibernate 6.5, MariaDB |
 | Migrations | Flyway (`flyway-mysql`) |
 | Validation | Jakarta Validation (`spring-boot-starter-validation`) |
@@ -67,6 +69,7 @@ This service provides authentication for the entire shopping-list ecosystem. Oth
 | Migrations | Flyway (`flyway-mysql`) |
 | Validation | Jakarta Validation |
 | Password hashing | BCrypt |
+| Rate limiting | bucket4j (`bucket4j_jdk17-core`) |
 | Threading | Virtual threads (`spring.threads.virtual.enabled=true`) |
 | Build | Maven |
 
@@ -103,6 +106,18 @@ All configuration is in `src/main/resources/application.properties`. Sensitive v
 - **Datasource:** `jdbc:mariadb://localhost:3306/shopping_list_users_db`
 - **Flyway:** enabled, same database
 - **JPA:** `ddl-auto` set per profile (`none` for dev/prod)
+
+### Rate limiting (`GET /user`)
+
+The public token-validation endpoint is rate limited per client IP (in-memory bucket4j token bucket).
+
+| Property | Default | Description |
+|----------|---------|-------------|
+| `security.rate-limiter.enabled` | `true` | Enable/disable the limiter |
+| `security.rate-limiter.limit` | `30` | Max requests per period per IP |
+| `security.rate-limiter.period-minutes` | `1` | Period length in minutes |
+
+Over the limit → `429 Too Many Requests` with a `Retry-After` header. The `dev` profile raises the limit to `120`. Buckets live in the instance memory (not shared across replicas); behind a load balancer the same limit should be enforced at the infrastructure layer (e.g. Nginx). Client IP is taken from `request.getRemoteAddr()` – make sure the reverse proxy forwards the real client IP.
 
 ## Database
 
@@ -163,7 +178,7 @@ Authentication is via `Authorization: Bearer <JWT>` header unless stated otherwi
 | Method | Path | Auth | Request | Response | Description |
 |--------|------|------|---------|----------|-------------|
 | `POST` | `/user` | Public | `UserRequestDto` | `LocalDateTime` | Register user (returns savedTime) |
-| `POST` | `/user/register` | Public | `UserRequestDto` | `TokenDto` + cookie | Register and auto‑login |
+| `POST` | `/user/register` | Public | `UserRequestDto` | `LocalDateTime` (`201`) | Register user – always `201` + savedTime (duplicates silently accepted), no auto‑login |
 | `POST` | `/user/log` | Public | `UserRequestDto` | `TokenDto` + cookie | Login |
 | `GET` | `/user/logout` | Public | — | `Boolean(true)` + cleared cookie | Revoke all tokens, clear cookie |
 | `GET` | `/user/refresh` | Refresh token¹ | — | `TokenDto` + new cookie | Rotate refresh token |
@@ -189,7 +204,7 @@ Authentication is via `Authorization: Bearer <JWT>` header unless stated otherwi
 
 | Field | Type | Constraints | Description |
 |-------|------|-------------|-------------|
-| `userName` | string | **Required,** unique | Username |
+| `userName` | string | **Required** | Username (duplicates are silently accepted by the server) |
 | `password` | string | **Required,** 8–64 chars | Plain‑text password (BCrypt hashed server‑side) |
 
 #### `TokenDto`
@@ -222,7 +237,7 @@ Authentication is via `Authorization: Bearer <JWT>` header unless stated otherwi
 
 ### Example flows
 
-#### Registration + auto‑login
+#### Registration (no auto‑login)
 
 ```
 POST /user/register
@@ -233,13 +248,14 @@ Content-Type: application/json
   "password": "bezpieczneHaslo123"
 }
 
-→ 200 OK
-Set-Cookie: refreshToken=eyJ...; HttpOnly; Secure; SameSite=Strict
-{
-  "accessToken": "eyJhbGciOiJIUzI1NiJ9...",
-  "refreshToken": "eyJhbGciOiJIUzI1NiJ9..."
-}
+→ 201 Created
+"2026-10-11T12:34:56.789"
 ```
+
+The endpoint always returns `201` with the saved timestamp, even when the username
+already exists, so it does not reveal whether an account exists. The client logs in
+separately with `POST /user/log`; if the username was taken, login fails with a generic
+"Invalid username or password" error.
 
 #### Login
 
@@ -304,6 +320,7 @@ Set-Cookie: refreshToken=eyJ...; HttpOnly; Secure; SameSite=Strict
   - Reads `Authorization: Bearer <token>` header, falls back to `refreshToken` cookie
   - For `/user/refresh`: validates as a refresh token
   - For all other paths: validates as an access token
+- **Rate limiting:** `RateLimitFilter` (before `UsernamePasswordAuthenticationFilter`) limits `GET /user` per client IP; exceeding the limit returns `429` with `Retry-After`
 - **Permitted paths:** `GET /user`, `POST /user`, `POST /user/register`, `POST /user/log`, `GET /user/logout`
 - **Admin-only paths (`ROLE_ADMIN`):** `GET /user/all`, `PATCH /user/{userName}/role/{role}`, `PATCH /user/{userName}/password`, `DELETE /user/{userName}`
 - **All other paths:** require valid authentication
@@ -330,7 +347,7 @@ Tests require a MariaDB instance and the JWT secret environment variables.
 
 ```
 src/main/java/pl/kamjer/ShoppingSecService/
-├── config/security/      # JwtAuthFilter, AuthEntryPoint, UserDetailService, WebSecurityConfiguration
+├── config/security/      # JwtAuthFilter, RateLimitFilter + RateLimitConfig, AuthEntryPoint, UserDetailService, WebSecurityConfiguration
 ├── controller/           # UserController + ShoppingListControllerAdvice (global error handler)
 ├── model/                # JPA entities (User, RefreshToken) and DTOs
 ├── repository/           # Spring Data repositories (UserRepository, JwtRepository)

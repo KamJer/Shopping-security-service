@@ -6,10 +6,11 @@ import jakarta.validation.Valid;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
-import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.web.bind.annotation.*;
+import pl.kamjer.ShoppingSecService.exception.AuthenticationFailedException;
 import pl.kamjer.ShoppingSecService.model.dto.TokenDto;
 import pl.kamjer.ShoppingSecService.model.dto.UserAdminDto;
 import pl.kamjer.ShoppingSecService.model.dto.UserDto;
@@ -47,9 +48,11 @@ public class UserController {
     }
 
     @PostMapping(path = "/register")
-    public ResponseEntity<TokenDto> registerUser(@Valid @RequestBody UserRequestDto user) {
-        userService.insertUser(user);
-        return loginUser(user);
+    public ResponseEntity<LocalDateTime> registerUser(@Valid @RequestBody UserRequestDto user) {
+//        always returns success (201 + savedTime) even when the user name already exists,
+//        so the endpoint does not leak whether an account exists (username enumeration).
+//        No auto-login: the client calls /user/log separately after registering.
+        return ResponseEntity.status(HttpStatus.CREATED).body(userService.insertUser(user));
     }
 
     @PostMapping(path = "/log")
@@ -99,7 +102,7 @@ public class UserController {
                     .orElse(null);
         }
         if (token == null) {
-            throw new BadCredentialsException("No token found");
+            throw new AuthenticationFailedException("Invalid or expired token");
         }
         TokenDto tokens = jwtService.refresh(token);
         ResponseCookie refreshCookie = ResponseCookie.from("refreshToken", tokens.getRefreshToken())
@@ -113,9 +116,9 @@ public class UserController {
     }
 
     @GetMapping
-    public ResponseEntity<UserInfoDto> validateUser(@RequestHeader("Authorization") String authHeader) {
+    public ResponseEntity<UserInfoDto> validateUser(@RequestHeader(value = "Authorization", required = false) String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            throw new BadCredentialsException("Invalid authorization header");
+            throw new AuthenticationFailedException("Invalid or expired token");
         }
         return ResponseEntity.ok(userService.validateUser(authHeader.substring(7)));
     }
