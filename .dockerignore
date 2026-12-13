@@ -1,0 +1,13 @@
+target/
+.git/
+.gitignore
+*.iml
+.mvn/
+mvnw
+mvnw.cmd
+HELP.md
+README.md
+fix_plan.md
+raport.md
+tagi_problemy.csv
+logs/
