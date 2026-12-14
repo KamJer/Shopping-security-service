@@ -168,6 +168,25 @@ Development:
 mvn spring-boot:run -Dspring-boot.run.profiles=dev
 ```
 
+## Docker
+
+A multi-stage `Dockerfile` (Maven 3.9 build → `eclipse-temurin:21-jre-alpine` runtime) is included:
+
+```bash
+docker build -t shopping-list-auth .
+docker run -d -p 4443:4443 \
+  -e DB_USERNAME=... -e DB_PASSWORD=... \
+  -e JWT_ACCESS_SECRET=... -e JWT_REFRESH_SECRET=... \
+  shopping-list-auth
+```
+
+For a full local stack (all three backend services + the web frontend on one Docker network), use the `docker-compose.yml` at the repository root:
+
+```bash
+docker compose up -d --build
+docker compose down
+```
+
 ## API
 
 All endpoints are mapped to `/user`.  
